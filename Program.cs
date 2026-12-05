@@ -1,31 +1,36 @@
 ﻿// LARPBridge - Steam-мост для «Osta | LARP-Together».
-// В Osta нет Steam-сети (только UDP-драйвер UE на порту 7777). Мост пересылает UDP-пакеты игры через
-// Steam (ретрансляция Valve, без проброса портов и VPN):
-//   хост:  друзья подключаются к мосту по Steam -> мост шлёт их пакеты игре на 127.0.0.1:7777
+// В Osta нет Steam-сети (только UDP-драйвер UE на порту 7777). Мост пересылает UDP-пакеты игры другу:
+//   хост:  друзья подключаются к мосту -> мост шлёт их пакеты игре на 127.0.0.1:7777
 //          (у каждого гостя свой локальный UDP-сокет - для игры это разные клиенты)
 //   гость: мост слушает 127.0.0.1:7778, игра подключается туда (open 127.0.0.1:7778) -> пакеты идут хосту
+// Два пути, гость пробует оба сразу и берёт тот, что ответил первым:
+//   напрямую - UDP с пробиванием NAT (адреса через лобби Steam) + проброс порта на роутере по UPnP;
+//   через Steam - ISteamNetworkingMessages (ретрансляция Valve, SDR).
 // Друг находится сам: хост создаёт лобби Steam «только для друзей»; мост гостя ищет среди друзей того,
 // кто сейчас в таком лобби (или берёт SteamID из командной строки).
 //
-//   LARPBridge host  [--game-port 7777] [--status <файл>] [--parent <pid>]
-//   LARPBridge join  [steamid|auto] [--listen 7778] [--status <файл>] [--parent <pid>]
+//   LARPBridge host  [--game-port 7777] [--status <файл>]
+//   LARPBridge join  [steamid|auto] [--listen 7778] [--status <файл>]
+//   LARPBridge check                 - самопроверка: Steam, ретрансляция Valve, внешний адрес, UPnP (пишет в bridge.log)
 //   LARPBridge selftest [--game-port 7777] [--listen 7778]   - тот же ретранслятор без Steam (проверка проводки)
 // Состояние - в файл статуса (строки ключ=значение), его читает мод.
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Xml.Linq;
 using Steamworks;
-using Steamworks.Data;
 
 namespace LARPBridge;
 
 static class Program
 {
-    public const uint OstaAppId = 3997240;   // Osta: у обоих игроков она куплена; Steam покажет «играет в Osta»
-    public const uint SpacewarAppId = 480;   // запасной: тестовый AppID Valve, если с Osta Steam не стартовал
+    public const uint SpacewarAppId = 480;   // тестовый AppID Valve: ретрансляция для P2P у него включена
     public const string LobbyKey = "larp_together";
+    public const int HostDirectPort = 7779;  // прямой путь хоста (его можно пробросить на роутере вручную)
+    public const int GuestDirectPort = 7780;
 
     public static Status St = null!;
     public static volatile bool Quit;
@@ -33,6 +38,7 @@ static class Program
     static string? heartbeat;
     static string? instance;   // номер этого запуска; мод пишет номер текущего в bridge_owner - чужой номер = выйти
     static readonly DateTime started = DateTime.Now;
+    static bool steamUp;
 
     static int Main(string[] args)
     {
@@ -52,25 +58,26 @@ static class Program
         int listen = int.Parse(Opt("--listen", "7778"));
         try { Console.Title = "LARP-Together Steam bridge (" + mode + ")"; } catch { }
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; Quit = true; };
-        Log("LARPBridge " + string.Join(' ', args));
+        Log("LARPBridge " + Version + " " + string.Join(' ', args));
         try
         {
             switch (mode)
             {
-                case "host": return Host(gamePort, Opt("--appid", "")).GetAwaiter().GetResult();
-                case "join": return Join(args.Length > 1 && !args[1].StartsWith("--") ? args[1] : "auto", listen, Opt("--appid", "")).GetAwaiter().GetResult();
+                case "host": return Host(gamePort, Opt("--appid", ""));
+                case "join": return Join(args.Length > 1 && !args[1].StartsWith("--") ? args[1] : "auto", listen, Opt("--appid", ""));
+                case "check": return Check(Opt("--appid", ""));
                 case "selftest": return SelfTest(gamePort, listen);
                 case "stun":
                     {
                         // проверка: внешний адрес и тип NAT этого ПК (Steam не нужен)
-                        using var s = DirectSock.Open(out var pub, out var lan);
+                        using var s = DirectSock.Open(0, out var pub, out var lan);
                         Log($"stun: public {pub ?? "none"}, lan {lan ?? "none"}");
                         St.Set("pub", pub ?? ""); St.Set("lan", lan ?? ""); St.Flush();
                         return pub != null ? 0 : 1;
                     }
                 case "directtest": return DirectTest(gamePort, listen);
                 default:
-                    Console.WriteLine("usage: LARPBridge host | join [steamid|auto] | selftest");
+                    Console.WriteLine("usage: LARPBridge host | join [steamid|auto] | check | selftest");
                     return 2;
             }
         }
@@ -82,15 +89,23 @@ static class Program
         }
         finally
         {
-            try { SteamClient.Shutdown(); } catch { }
+            Quit = true;
+            Upnp.Unmap();
+            if (steamUp) { try { SteamAPI.Shutdown(); } catch { } }
         }
     }
 
+    public const string Version = "2.0";
+
+    static readonly object logLock = new();
     public static void Log(string s)
     {
         var line = DateTime.Now.ToString("HH:mm:ss ") + s;
-        Console.WriteLine(line);
-        try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "bridge.log"), line + Environment.NewLine); } catch { }
+        lock (logLock)
+        {
+            Console.WriteLine(line);
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "bridge.log"), line + Environment.NewLine); } catch { }
+        }
     }
 
     // игра закрылась или мод попросил остановиться (файл bridge_stop рядом со статусом)
@@ -117,43 +132,90 @@ static class Program
         return File.Exists(St.StopFile);
     }
 
-    static bool InitSteam(string appidOpt)
+    // обработчики Steam (лобби, запросы соединений) вызываются только отсюда - из главного потока
+    public static void Pump() { if (steamUp) SteamAPI.RunCallbacks(); }
+    // ждать, пока done() не станет true, обслуживая Steam
+    static bool WaitFor(Func<bool> done, double seconds)
     {
-        var ids = new List<uint>();
-        if (uint.TryParse(appidOpt, out var forced)) ids.Add(forced);
-        // 480 (Spacewar): сеть ретрансляции Valve для P2P у него включена. С AppID Osta (у игры своей Steam-сети нет)
-        // соединение до хоста не доходило - «Lost the Steam connection (Misc_Timeout)». Оба моста - на одном AppID.
-        else { ids.Add(SpacewarAppId); ids.Add(OstaAppId); }
-        foreach (var id in ids)
+        var until = DateTime.Now.AddSeconds(seconds);
+        while (DateTime.Now < until && !ShouldStop())
         {
-            try
-            {
-                SteamClient.Init(id, true);
-                Log($"steam: ok as {SteamClient.Name} ({SteamClient.SteamId}), app {id}");
-                St.Set("app", id.ToString());
-                SteamNetworkingUtils.InitRelayNetworkAccess();
-                // без готовой сети ретрансляции соединение может уйти в таймаут
-                var t0 = DateTime.Now;
-                while ((DateTime.Now - t0).TotalSeconds < 20)
-                {
-                    var stat = SteamNetworkingUtils.Status;
-                    if (stat == SteamNetworkingAvailability.Current) break;
-                    Thread.Sleep(200);
-                }
-                Log("steam: relay network " + SteamNetworkingUtils.Status);
-                return true;
-            }
-            catch (Exception ex) { Log($"steam: init with app {id} failed: {ex.Message}"); }
+            Pump();
+            if (done()) return true;
+            Thread.Sleep(20);
         }
-        St.Set("state", "steam_error");
-        St.Set("msg", "Steam is not running or not logged in");
-        St.Flush();
-        return false;
+        return done();
+    }
+
+    static bool InitSteam(string appidOpt, bool waitRelay = true)
+    {
+        uint id = uint.TryParse(appidOpt, out var forced) ? forced : SpacewarAppId;
+        // мост запускает игра - он наследует её SteamAppId (Osta); Steam должен видеть мост как отдельное приложение
+        Environment.SetEnvironmentVariable("SteamAppId", id.ToString());
+        Environment.SetEnvironmentVariable("SteamGameId", id.ToString());
+        ESteamAPIInitResult r; string err;
+        try { r = SteamAPI.InitEx(out err); }
+        catch (Exception ex) { r = ESteamAPIInitResult.k_ESteamAPIInitResult_FailedGeneric; err = ex.Message; }
+        if (r != ESteamAPIInitResult.k_ESteamAPIInitResult_OK)
+        {
+            Log($"steam: init failed ({r}): {err}");
+            St.Set("state", "steam_error");
+            St.Set("msg", "Steam is not running or not logged in");
+            St.Flush();
+            return false;
+        }
+        steamUp = true;
+        uint real = SteamUtils.GetAppID().m_AppId;
+        Log($"steam: ok as {SteamFriends.GetPersonaName()} ({SteamUser.GetSteamID()}), app {real}" + (real != id ? $" (asked for {id}!)" : ""));
+        St.Set("app", real.ToString());
+        SteamDebug.Hook();
+        SteamNetworkingUtils.InitRelayNetworkAccess();
+        if (waitRelay) WaitRelay();
+        return true;
+    }
+    // без готовой сети ретрансляции и подписи Steam соединение уходит в таймаут
+    static void WaitRelay()
+    {
+        WaitFor(() => RelayStatus(out _) == ESteamNetworkingAvailability.k_ESteamNetworkingAvailability_Current
+                   && AuthStatus(out _) == ESteamNetworkingAvailability.k_ESteamNetworkingAvailability_Current, 20);
+        var rs = RelayStatus(out var rmsg); var au = AuthStatus(out var amsg);
+        Log($"steam: relay network {Short(rs)} ({rmsg}); auth {Short(au)} ({amsg})");
+        St.Set("relay", Short(rs)); St.Set("auth", Short(au));
+    }
+    public static ESteamNetworkingAvailability RelayStatus(out string msg)
+    {
+        var a = SteamNetworkingUtils.GetRelayNetworkStatus(out var st); msg = st.m_debugMsg ?? ""; return a;
+    }
+    public static ESteamNetworkingAvailability AuthStatus(out string msg)
+    {
+        var a = SteamNetworkingSockets.GetAuthenticationStatus(out var st); msg = st.m_debugMsg ?? ""; return a;
+    }
+    static string Short(ESteamNetworkingAvailability a) => a.ToString().Replace("k_ESteamNetworkingAvailability_", "");
+
+    public static bool IsFriend(CSteamID id)
+    {
+        try { return SteamFriends.GetFriendRelationship(id) == EFriendRelationship.k_EFriendRelationshipFriend; } catch { return false; }
+    }
+    public static string NameOf(CSteamID id)
+    {
+        try { var n = SteamFriends.GetFriendPersonaName(id); return string.IsNullOrEmpty(n) ? id.ToString() : n; } catch { return id.ToString(); }
+    }
+
+    // ===================== самопроверка =====================
+    static int Check(string appid)
+    {
+        St.Set("state", "checking"); St.Set("mode", "check"); St.Flush();
+        bool steam = InitSteam(appid);
+        using var s = DirectSock.Open(0, out var pub, out var lan);
+        var up = Upnp.Map(((IPEndPoint)s.Client.LocalEndPoint!).Port, lan, pub);
+        Log($"check: steam {(steam ? "ok" : "FAILED")}, public {pub ?? "none"}, lan {lan ?? "none"}, upnp {up ?? "none"}");
+        St.Set("state", "done"); St.Set("pub", pub ?? ""); St.Set("upnp", up ?? ""); St.Flush();
+        return steam ? 0 : 1;
     }
 
     // ===================== хост =====================
-    // Слушает сразу двумя способами: напрямую (пробивание NAT, адреса - через лобби Steam) и через Steam P2P.
-    static async Task<int> Host(int gamePort, string appid)
+    // Слушает сразу двумя способами: напрямую (пробивание NAT + UPnP, адреса - через лобби Steam) и через Steam.
+    static int Host(int gamePort, string appid)
     {
         St.Set("state", "starting"); St.Set("mode", "host"); St.Flush();
         if (!InitSteam(appid)) return 1;
@@ -161,49 +223,56 @@ static class Program
         P2P.Setup();
         HostDirect.Start();
 
-        Lobby? lobby = null;
-        try
+        CSteamID lobby = CSteamID.Nil;
+        LobbyCreated_t? created = null;
+        var cr = CallResult<LobbyCreated_t>.Create((r, fail) => { if (!fail) created = r; });
+        cr.Set(SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, 8));
+        WaitFor(() => created.HasValue, 15);
+        if (created.HasValue && created.Value.m_eResult == EResult.k_EResultOK)
         {
-            lobby = await SteamMatchmaking.CreateLobbyAsync(8);
-            if (lobby.HasValue)
-            {
-                var l = lobby.Value;
-                l.SetFriendsOnly(); l.SetJoinable(true);
-                l.SetData(LobbyKey, "1");
-                l.SetData("host", SteamClient.SteamId.ToString());
-                if (HostDirect.Pub != null) l.SetData("addr", HostDirect.Pub);
-                if (HostDirect.Lan != null) l.SetData("laddr", HostDirect.Lan);
-                Log("host: lobby " + l.Id);
-            }
+            lobby = new CSteamID(created.Value.m_ulSteamIDLobby);
+            SteamMatchmaking.SetLobbyJoinable(lobby, true);
+            SteamMatchmaking.SetLobbyData(lobby, LobbyKey, "1");
+            SteamMatchmaking.SetLobbyData(lobby, "host", SteamUser.GetSteamID().ToString());
+            SteamMatchmaking.SetLobbyData(lobby, "ver", Version);
+            foreach (var (k, v) in HostDirect.Addrs()) SteamMatchmaking.SetLobbyData(lobby, k, v);
+            Log("host: lobby " + lobby);
         }
-        catch (Exception ex) { Log("host: lobby failed (friends can still join by SteamID): " + ex.Message); }
+        else Log("host: lobby failed (" + (created.HasValue ? created.Value.m_eResult.ToString() : "no answer") + ") - friends can still join by SteamID");
         SteamFriends.SetRichPresence("status", "Hosting LARP-Together co-op");
         St.Set("state", "hosting");
-        St.Set("steamid", SteamClient.SteamId.ToString());
-        St.Set("name", SteamClient.Name);
+        St.Set("steamid", SteamUser.GetSteamID().ToString());
+        St.Set("name", SteamFriends.GetPersonaName());
         St.Set("msg", "Friends can join you with \"Join a Steam friend\"");
         St.Flush();
-        Log("host: waiting for friends (direct " + (HostDirect.Pub ?? "unavailable") + ", Steam P2P)");
+        Log("host: waiting for friends (direct " + string.Join(" / ", HostDirect.Addrs().Select(a => a.Item2)) + ", Steam)");
 
         var lastStatus = DateTime.MinValue; var lastPunch = DateTime.MinValue;
+        var seen = new HashSet<string>();
         while (!ShouldStop())
         {
+            Pump();
             HostP2P.Pump();
-            HostDirect.Pump();
             // гости из лобби, с которыми прямой связи ещё нет: стучимся к ним (открыть свой NAT навстречу)
-            if (lobby.HasValue && (DateTime.Now - lastPunch).TotalMilliseconds > 250)
+            if (lobby.IsValid() && (DateTime.Now - lastPunch).TotalMilliseconds > 250)
             {
                 lastPunch = DateTime.Now;
                 try
                 {
-                    var l = lobby.Value;
-                    foreach (var m in l.Members)
+                    int n = SteamMatchmaking.GetNumLobbyMembers(lobby);
+                    for (int i = 0; i < n; i++)
                     {
-                        if (m.Id == SteamClient.SteamId) continue;
-                        HostDirect.Punch(m.Name, l.GetMemberData(m, "addr"), l.GetMemberData(m, "laddr"));
+                        var m = SteamMatchmaking.GetLobbyMemberByIndex(lobby, i);
+                        if (m == SteamUser.GetSteamID()) continue;
+                        string? Md(string k) { var v = SteamMatchmaking.GetLobbyMemberData(lobby, m, k); return string.IsNullOrEmpty(v) ? null : v; }
+                        var name = NameOf(m);
+                        var addrs = new[] { Md("addr"), Md("uaddr"), Md("laddr") };
+                        var key = m + "|" + string.Join(",", addrs);
+                        if (seen.Add(key)) Log($"host: {name} is in the lobby, knocking at {string.Join(" / ", addrs.Select(a => a ?? "-"))}");
+                        HostDirect.Punch(name, addrs);
                     }
                 }
-                catch { }
+                catch (Exception ex) { Log("host: lobby members: " + ex.Message); }
             }
             if ((DateTime.Now - lastStatus).TotalSeconds > 1)
             {
@@ -217,67 +286,89 @@ static class Program
             Thread.Sleep(1);
         }
         Log("host: stopping");
-        foreach (var p in HostP2P.Peers.Values) { p.Dispose(); try { SteamNetworking.CloseP2PSessionWithUser(p.Id); } catch { } }
+        foreach (var p in HostP2P.Peers.Values) { p.Dispose(); P2P.Close(p.Id); }
         foreach (var p in HostDirect.Peers.Values) p.Dispose();
-        lobby?.Leave();
+        if (lobby.IsValid()) SteamMatchmaking.LeaveLobby(lobby);
         SteamFriends.ClearRichPresence();
         St.Set("state", "stopped"); St.Flush();
         return 0;
     }
 
     // ===================== гость =====================
-    static async Task<int> Join(string target, int listen, string appid)
+    static int Join(string target, int listen, string appid)
     {
         St.Set("state", "starting"); St.Set("mode", "join"); St.Set("port", listen.ToString()); St.Flush();
-        if (!InitSteam(appid)) return 1;
+        if (!InitSteam(appid, false)) return 1;
+        uint myApp = SteamUtils.GetAppID().m_AppId;
 
-        SteamId host = default;
-        Lobby? hostLobby = null;
-        if (ulong.TryParse(target, out var sid)) host = sid;
-        // друг, который сейчас хостит (в его лобби стоит наша метка); ждём до 60 с - вдруг он ещё запускает
-        var t0 = DateTime.Now;
-        while (host.Value == 0 && !ShouldStop())
+        CSteamID host = CSteamID.Nil;
+        CSteamID hostLobby = CSteamID.Nil;
+        bool pickMode = target == "pick";
+        var t0 = DateTime.Now; var lastList = "";
+        // pick: список друзей-хостов - в статус (меню показывает кнопки), выбор мод пишет в bridge_pick.
+        // auto: первый найденный хост. SteamID: этот друг (его лобби - для прямого пути, если он в нём).
+        while (!host.IsValid() && !ShouldStop())
         {
-            St.Set("state", "searching"); St.Set("msg", "Looking for a friend who hosts LARP-Together..."); St.Flush();
-            var found = new List<(Friend f, SteamId h, Lobby l)>();
-            foreach (var f in SteamFriends.GetFriends())
+            var hosts = FindHosts(myApp, pickMode);
+            if (pickMode)
             {
-                try
+                var list = string.Join(",", hosts.Select(h => h.f.m_SteamID));
+                if (list != lastList) { lastList = list; Log("join: friends hosting: " + (hosts.Count == 0 ? "none" : string.Join(", ", hosts.Select(h => NameOf(h.f) + (h.ours ? "" : " (no mark)"))))); }
+                foreach (var k in St.Keys().Where(k => k.StartsWith("h") && k.Length <= 4 && k.Skip(1).All(char.IsDigit)).ToList()) St.Remove(k);
+                St.Set("hosts", hosts.Count.ToString());
+                for (int i = 0; i < hosts.Count; i++) St.Set("h" + (i + 1), hosts[i].f.m_SteamID + "|" + NameOf(hosts[i].f));
+                St.Set("state", "choose");
+                St.Set("msg", hosts.Count == 0 ? "No friends are hosting LARP-Together right now" : "Pick a friend to join");
+                St.Flush();
+                string? picked = null;
+                try { if (File.Exists(St.PickFile)) picked = File.ReadAllText(St.PickFile).Trim(); } catch { }
+                if (picked != null && ulong.TryParse(picked, out var pv))
                 {
-                    var gi = f.GameInfo;
-                    var lob = gi?.Lobby;
-                    if (lob == null) continue;
-                    var l = lob.Value;
-                    // данные чужого лобби видны только после запроса
-                    l.Refresh();
-                    await Task.Delay(150);
-                    if (l.GetData(LobbyKey) == "1" || f.IsPlayingThisGame)
-                    {
-                        var h = ulong.TryParse(l.GetData("host"), out var hv) && hv != 0 ? (SteamId)hv : l.Owner.Id;
-                        if (h.Value == 0) h = f.Id;
-                        found.Add((f, h, l));
-                    }
+                    var h = hosts.FirstOrDefault(x => x.f.m_SteamID == pv);
+                    if (h.f.IsValid()) { host = h.host; hostLobby = h.lobby; St.Set("friend", NameOf(h.f)); }
+                    else { host = new CSteamID(pv); St.Set("friend", NameOf(host)); }
+                    Log($"join: picked {St.Get("friend")} ({host})" + (hostLobby.IsValid() ? $", lobby {hostLobby}" : " - not in a lobby, Steam path only"));
+                    break;
                 }
-                catch { }
+                if ((DateTime.Now - t0).TotalMinutes > 10)
+                {
+                    St.Set("state", "error"); St.Set("msg", "Nobody was picked - press Join a Steam friend again"); St.Flush();
+                    return 1;
+                }
+                WaitFor(() => File.Exists(St.PickFile), 2);
+                continue;
             }
-            if (found.Count > 0)
+            if (ulong.TryParse(target, out var sid))
             {
-                var pick = found[0];
-                if (found.Count > 1)
-                    Log("join: several friends host (" + string.Join(", ", found.Select(x => x.f.Name)) + "), taking " + pick.f.Name);
-                host = pick.h; hostLobby = pick.l;
-                St.Set("friend", pick.f.Name);
-                Log($"join: host {pick.f.Name} ({host}), lobby {pick.l.Id}");
+                var h = hosts.FirstOrDefault(x => x.f.m_SteamID == sid || x.host.m_SteamID == sid);
+                if (h.f.IsValid()) { host = h.host; hostLobby = h.lobby; St.Set("friend", NameOf(h.f)); }
+                else host = new CSteamID(sid);
                 break;
             }
+            St.Set("state", "searching"); St.Set("msg", "Looking for a friend who hosts LARP-Together..."); St.Flush();
+            if (hosts.Count > 0)
+            {
+                var pick = hosts[0];
+                if (hosts.Count > 1)
+                    Log("join: several friends host (" + string.Join(", ", hosts.Select(x => NameOf(x.f))) + "), taking " + NameOf(pick.f));
+                host = pick.host; hostLobby = pick.lobby;
+                St.Set("friend", NameOf(pick.f));
+                break;
+            }
+            // ждём до 60 с - вдруг он ещё запускает
             if ((DateTime.Now - t0).TotalSeconds > 60)
             {
                 St.Set("state", "error"); St.Set("msg", "No friend is hosting LARP-Together right now"); St.Flush();
                 return 1;
             }
-            await Task.Delay(2000);
+            WaitFor(() => false, 2);
         }
         if (ShouldStop()) return 0;
+        foreach (var k in St.Keys().Where(k => k == "hosts" || (k.StartsWith("h") && k.Length <= 4 && k.Skip(1).All(char.IsDigit))).ToList()) St.Remove(k);
+        St.Set("friend", St.Get("friend") ?? NameOf(host));
+        Log($"join: host {St.Get("friend")} ({host})" + (hostLobby.IsValid() ? $", lobby {hostLobby}" : ""));
+        // сеть ретрансляции Valve могла ещё не подняться (поиск друзей её не ждёт)
+        WaitRelay();
 
         St.Set("state", "connecting"); St.Set("msg", "Connecting..."); St.Flush();
         using var udp = BindLocal(listen);
@@ -285,73 +376,84 @@ static class Program
         _ = Task.Run(() => Guest.GameLoop(udp));
         Log($"join: game should connect to 127.0.0.1:{listen}");
 
-        // прямой путь: свой внешний адрес (STUN) - в лобби хоста, его адрес - оттуда же; стучимся друг к другу
-        bool direct = false;
-        if (hostLobby.HasValue)
+        // прямой путь: свои адреса - в данные участника лобби хоста, его адреса - оттуда же; стучимся друг к другу
+        GuestDirect.Start();
+        if (hostLobby.IsValid())
         {
-            GuestDirect.Start();
-            try
+            LobbyEnter_t? entered = null;
+            var cr = CallResult<LobbyEnter_t>.Create((r, fail) => { if (!fail) entered = r; });
+            cr.Set(SteamMatchmaking.JoinLobby(hostLobby));
+            WaitFor(() => entered.HasValue, 10);
+            if (entered.HasValue && entered.Value.m_EChatRoomEnterResponse == (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
-                var joined = await SteamMatchmaking.JoinLobbyAsync(hostLobby.Value.Id);
-                if (joined.HasValue)
-                {
-                    var l = joined.Value;
-                    if (GuestDirect.Pub != null) l.SetMemberData("addr", GuestDirect.Pub);
-                    if (GuestDirect.Lan != null) l.SetMemberData("laddr", GuestDirect.Lan);
-                    var ha = l.GetData("addr"); var hl = l.GetData("laddr");
-                    Log($"join: in the host's lobby; host direct {ha} / lan {hl}, mine {GuestDirect.Pub} / {GuestDirect.Lan}");
-                    direct = GuestDirect.SetTargets(ha, hl);
-                    hostLobby = l;
-                }
-                else Log("join: couldn't join the host's lobby - direct path off");
+                foreach (var (k, v) in GuestDirect.Addrs()) SteamMatchmaking.SetLobbyMemberData(hostLobby, k, v);
+                string? Ld(string k) { var v = SteamMatchmaking.GetLobbyData(hostLobby, k); return string.IsNullOrEmpty(v) ? null : v; }
+                var hostAddrs = new[] { Ld("addr"), Ld("uaddr"), Ld("faddr"), Ld("laddr") };
+                Log($"join: in the host's lobby (host bridge {Ld("ver") ?? "1.x"}); host direct {string.Join(" / ", hostAddrs.Select(a => a ?? "-"))}; mine {string.Join(" / ", GuestDirect.Addrs().Select(a => a.Item2))}");
+                GuestDirect.SetTargets(hostAddrs);
             }
-            catch (Exception ex) { Log("join: lobby join failed: " + ex.Message); }
+            else
+            {
+                Log("join: couldn't enter the host's lobby (" + (entered.HasValue ? ((EChatRoomEnterResponse)entered.Value.m_EChatRoomEnterResponse).ToString() : "no answer") + ") - direct path off");
+                hostLobby = CSteamID.Nil;
+            }
         }
 
-        string mode = direct ? "direct" : "steam";
-        if (!direct) { P2P.Setup(); Log($"join: connecting to {host} over Steam P2P (app {St.Get("app")})"); }
-        else Log("join: punching through NAT to the host...");
+        // оба пути сразу: кто первым ответил, тот и везёт пакеты игры; переключаемся, только если он замолчал
+        P2P.Setup();
         GuestP2P.Host = host;
-        var lastStatus = DateTime.MinValue; var lastHello = DateTime.MinValue; var started = DateTime.Now; var modeAt = DateTime.Now;
-        bool wasUp = false;
+        Log($"join: knocking on {NameOf(host)} directly and through Steam at the same time");
+        string? via = null;
+        var lastStatus = DateTime.MinValue; var lastDirectHello = DateTime.MinValue; var lastSteamHello = DateTime.MinValue;
+        var startedAt = DateTime.Now; var lastSteamState = ""; var stateSaid = new Dictionary<string, DateTime>();
+        bool gaveUp = false, directLogged = false;
         while (!ShouldStop())
         {
-            bool up;
-            if (mode == "direct") { GuestDirect.Pump(); up = GuestDirect.IsUp; }
-            else { GuestP2P.Pump(); up = GuestP2P.IsUp; }
+            Pump();
+            GuestP2P.Receive();
+            bool dUp = GuestDirect.IsUp, sUp = GuestP2P.IsUp;
             // «привет» хосту: пока не ответил - часто, потом раз в 2 с (держит NAT открытым и меряет пинг)
-            if ((DateTime.Now - lastHello).TotalMilliseconds > (up ? 2000 : (mode == "direct" ? 250 : 1000)))
+            if ((DateTime.Now - lastDirectHello).TotalMilliseconds > (dUp ? 2000 : 250)) { lastDirectHello = DateTime.Now; GuestDirect.Hello(); }
+            if (via != "direct" && (DateTime.Now - lastSteamHello).TotalMilliseconds > (sUp ? 2000 : 1000)) { lastSteamHello = DateTime.Now; GuestP2P.Hello(); }
+
+            string? want = via;
+            if (via == null) want = dUp ? "direct" : sUp ? "steam" : null;
+            else if (via == "direct" && !dUp && sUp) want = "steam";
+            else if (via == "steam" && !sUp && dUp) want = "direct";
+            if (want != via)
             {
-                lastHello = DateTime.Now;
-                if (mode == "direct") GuestDirect.Hello(); else GuestP2P.Hello();
+                Log(via == null ? $"join: host answered - connected ({want})" : $"join: {via} path went quiet, switching to {want}");
+                via = want;
             }
-            // прямой путь не пробился за 20 с - через Steam
-            if (mode == "direct" && !GuestDirect.EverUp && (DateTime.Now - modeAt).TotalSeconds > 20)
+            if (via == "direct") GuestDirect.SendGame(); else if (via == "steam") GuestP2P.SendGame(); else Guest.TrimQueue();
+            if (!directLogged && !GuestDirect.EverUp && (DateTime.Now - startedAt).TotalSeconds > 20)
             {
-                mode = "steam"; modeAt = DateTime.Now;
-                P2P.Setup();
-                Log($"join: direct path failed (NAT), trying Steam P2P to {host}");
+                directLogged = true;
+                Log(hostLobby.IsValid() ? "join: no direct answer in 20 s (routers block it) - still trying, and Steam too"
+                                        : "join: no direct path (the host isn't in a lobby) - Steam only");
             }
-            if (up != wasUp)
-            {
-                wasUp = up;
-                Log(up ? $"join: host answered - connected ({mode})" : "join: host stopped answering");
-            }
+
             if ((DateTime.Now - lastStatus).TotalSeconds > 1)
             {
                 lastStatus = DateTime.Now;
+                var ss = P2P.State(host);
+                // Steam перезапускает сессию раз в пару секунд - одно и то же состояние в журнал раз в 30 с
+                if (ss != lastSteamState) { lastSteamState = ss; if (!stateSaid.TryGetValue(ss, out var ts) || (DateTime.Now - ts).TotalSeconds > 30) { stateSaid[ss] = DateTime.Now; Log("join: steam session " + ss); } }
+                bool up = via != null && (via == "direct" ? dUp : sUp);
                 bool everUp = GuestDirect.EverUp || GuestP2P.EverUp;
                 if (up)
                 {
-                    St.Set("state", "ready"); St.Set("via", mode);
-                    St.Set("ping", (mode == "direct" ? GuestDirect.PingMs : GuestP2P.PingMs).ToString());
-                    St.Set("msg", "Connected to " + (St.Get("friend") ?? "host") + (mode == "direct" ? " directly" : " through Steam"));
+                    St.Set("state", "ready"); St.Set("via", via!);
+                    St.Set("ping", (via == "direct" ? GuestDirect.PingMs : GuestP2P.PingMs).ToString());
+                    St.Set("msg", "Connected to " + (St.Get("friend") ?? "host") + (via == "direct" ? " directly" : " through Steam"));
                 }
-                else if (!everUp && mode == "steam" && (DateTime.Now - modeAt).TotalSeconds > 30)
+                else if (!everUp && (DateTime.Now - startedAt).TotalSeconds > 45)
                 {
+                    var why = P2P.LastError ?? ss;
                     St.Set("state", "error");
-                    St.Set("msg", "Can't reach " + (St.Get("friend") ?? "the host") + (P2P.LastError != null ? " (" + P2P.LastError + ")" : ""));
-                    St.Flush(); Log("join: no answer from the host, giving up; last error " + (P2P.LastError ?? "none"));
+                    St.Set("msg", "Can't reach " + (St.Get("friend") ?? "the host") + " (direct: blocked; Steam: " + why + ")");
+                    St.Flush(); Log("join: no answer from the host in 45 s, giving up; steam " + why);
+                    gaveUp = true;
                     break;
                 }
                 else if (everUp) { St.Set("state", "error"); St.Set("msg", "Lost the host, trying again..."); }
@@ -359,10 +461,41 @@ static class Program
             }
             Thread.Sleep(1);
         }
-        try { SteamNetworking.CloseP2PSessionWithUser(host); } catch { }
-        hostLobby?.Leave();
-        St.Set("state", "stopped"); St.Flush();
-        return 0;
+        P2P.Close(host);
+        if (hostLobby.IsValid()) SteamMatchmaking.LeaveLobby(hostLobby);
+        if (!gaveUp) { St.Set("state", "stopped"); St.Flush(); }
+        return gaveUp ? 1 : 0;
+    }
+
+    // друзья, которые сейчас в лобби этой программы (сначала - с меткой LARP-Together: в Spacewar бывают и чужие)
+    static bool friendsFailed;
+    static List<(CSteamID f, CSteamID host, CSteamID lobby, bool ours)> FindHosts(uint myApp, bool oursOnly)
+    {
+        var cands = new List<(CSteamID f, CSteamID lobby)>();
+        try
+        {
+            int n = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
+            for (int i = 0; i < n; i++)
+            {
+                var f = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
+                if (!SteamFriends.GetFriendGamePlayed(f, out var gi)) continue;
+                if (gi.m_gameID.AppID().m_AppId != myApp || !gi.m_steamIDLobby.IsValid()) continue;
+                cands.Add((f, gi.m_steamIDLobby));
+                SteamMatchmaking.RequestLobbyData(gi.m_steamIDLobby);   // данные чужого лобби видны только после запроса
+            }
+        }
+        catch (Exception ex) { if (!friendsFailed) Log("join: friend list not ready: " + ex.Message); friendsFailed = true; }
+        if (cands.Count > 0) WaitFor(() => cands.All(c => SteamMatchmaking.GetLobbyData(c.lobby, LobbyKey) == "1"), 1.5);
+        var r = new List<(CSteamID f, CSteamID host, CSteamID lobby, bool ours)>();
+        foreach (var (f, lobby) in cands)
+        {
+            bool ours = SteamMatchmaking.GetLobbyData(lobby, LobbyKey) == "1";
+            var hs = SteamMatchmaking.GetLobbyData(lobby, "host");
+            var host = ulong.TryParse(hs, out var hv) && hv != 0 ? new CSteamID(hv) : f;
+            r.Add((f, host, lobby, ours));
+        }
+        // чужие программы на том же AppID - только если наших нет (в списке для выбора - никогда)
+        return r.Any(x => x.ours) || oursOnly ? r.Where(x => x.ours).ToList() : r;
     }
 
     // порт может быть ещё занят только что вышедшим мостом - подождать до 8 с
@@ -382,14 +515,16 @@ static class Program
         using var udp = BindLocal(listen); Guest.Udp = udp;
         _ = Task.Run(() => Guest.GameLoop(udp));
         GuestDirect.Start();
-        GuestDirect.SetTargets(null, HostDirect.Lan);
+        var hostLan = HostDirect.Addrs().FirstOrDefault(a => a.Item1 == "laddr").Item2;
+        var guestLan = GuestDirect.Addrs().FirstOrDefault(a => a.Item1 == "laddr").Item2;
+        GuestDirect.SetTargets(new[] { hostLan });
         St.Set("state", "ready"); St.Set("mode", "directtest"); St.Set("port", listen.ToString()); St.Flush();
-        Log($"directtest: host {HostDirect.Lan}, guest {GuestDirect.Lan}; game joins 127.0.0.1:{listen}");
+        Log($"directtest: host {hostLan}, guest {guestLan}; game joins 127.0.0.1:{listen}");
         var lastHello = DateTime.MinValue; var lastPunch = DateTime.MinValue; bool was = false;
         while (!ShouldStop())
         {
-            GuestDirect.Pump();
-            if ((DateTime.Now - lastPunch).TotalMilliseconds > 250) { lastPunch = DateTime.Now; HostDirect.Punch("guest", null, GuestDirect.Lan); }
+            GuestDirect.SendGame();
+            if ((DateTime.Now - lastPunch).TotalMilliseconds > 250) { lastPunch = DateTime.Now; HostDirect.Punch("guest", new[] { guestLan }); }
             if ((DateTime.Now - lastHello).TotalMilliseconds > (GuestDirect.IsUp ? 2000 : 250)) { lastHello = DateTime.Now; GuestDirect.Hello(); }
             if (GuestDirect.IsUp != was) { was = GuestDirect.IsUp; Log("directtest: " + (was ? "up, ping " + GuestDirect.PingMs + " ms" : "down")); }
             Thread.Sleep(1);
@@ -435,48 +570,118 @@ static class Program
     }
 }
 
-// ===================== Steam P2P (ISteamNetworking) =====================
-// Канал 0 - пакеты игры, канал 1 - служебные «hello/hi» (кто подключился, пинг). Классический Steam P2P:
-// сессия поднимается сама при первом пакете, Steam сам выбирает прямую связь или ретрансляцию Valve.
-// (Новый SteamNetworkingSockets из библиотеки 2020 года до хоста не доходил: ConnectRelay -> Misc_Timeout,
-// а слушающий сокет хоста не получал ни одного запроса.)
+// ===================== журнал сетевой библиотеки Steam =====================
+// Steam сам пишет, почему соединение не встало (нет маршрута, нет подписи, таймаут). Важное - в bridge.log.
+static class SteamDebug
+{
+    static FSteamNetworkingSocketsDebugOutput? keep;   // делегат должен жить, пока жив Steam
+    static int lines;
+    public static void Hook()
+    {
+        try
+        {
+            keep = (type, msg) =>
+            {
+                if (Interlocked.Increment(ref lines) > 400) return;
+                Program.Log("sdr: " + msg);
+            };
+            SteamNetworkingUtils.SetDebugOutputFunction(ESteamNetworkingSocketsDebugOutputType.k_ESteamNetworkingSocketsDebugOutputType_Msg, keep);
+        }
+        catch (Exception ex) { Program.Log("sdr: no debug output: " + ex.Message); }
+    }
+}
+
+// ===================== Steam: ISteamNetworkingMessages =====================
+// Канал 0 - пакеты игры, канал 1 - служебные «hello/hi» (кто подключился, пинг). Сессия поднимается сама при
+// первом сообщении; Steam сам выбирает прямую связь или ретрансляцию Valve. Принимаем только друзей.
+// (Старый ISteamNetworking из библиотеки 2020 года ни разу не соединил: Timeout, запрос до хоста не доходил.)
 static class P2P
 {
     public static volatile string? LastError;
-    static bool setup;
+    static Callback<SteamNetworkingMessagesSessionRequest_t>? cbReq;
+    static Callback<SteamNetworkingMessagesSessionFailed_t>? cbFail;
+    static readonly IntPtr[] buf = new IntPtr[64];
+    // ненадёжно, без задержки, сессия сама поднимается заново после обрыва
+    const int Flags = 0 /*Unreliable*/ | 1 /*NoNagle*/ | 32 /*AutoRestartBrokenSession*/;
+
     public static void Setup()
     {
-        if (setup) return; setup = true;
-        SteamNetworking.OnP2PSessionRequest += id =>
+        if (cbReq != null) return;
+        cbReq = Callback<SteamNetworkingMessagesSessionRequest_t>.Create(r =>
         {
-            // принимаем только друзей в Steam: SteamID публичен, иначе подключиться мог бы любой
-            bool friend = false;
-            try { friend = new Friend(id).IsFriend; } catch { }
-            if (!friend) { Program.Log("p2p: session request from " + id + " - not a friend, ignored"); return; }
-            Program.Log("p2p: session request from " + id + " - accepted");
-            SteamNetworking.AcceptP2PSessionWithUser(id);
-        };
-        SteamNetworking.OnP2PConnectionFailed += (id, err) =>
+            var ident = r.m_identityRemote;
+            var id = ident.GetSteamID();
+            // SteamID публичен: только друзья, иначе подключиться мог бы любой
+            if (!Program.IsFriend(id)) { Once("p2p: session request from " + id + " - not a friend, ignored"); return; }
+            Program.Log("p2p: session request from " + Program.NameOf(id) + " - accepted");
+            SteamNetworkingMessages.AcceptSessionWithUser(ref ident);
+        });
+        cbFail = Callback<SteamNetworkingMessagesSessionFailed_t>.Create(f =>
         {
-            LastError = err.ToString();
-            Program.Log("p2p: connection with " + id + " failed: " + err);
-        };
+            LastError = Reason(f.m_info);
+            Once("p2p: session with " + f.m_info.m_identityRemote.GetSteamID() + " failed: " + LastError);
+        });
     }
-    // ненадёжный пакет Steam P2P - не больше 1200 байт; крупный (редкость у UE) - надёжным, иначе пропадёт молча
-    public static void Send(SteamId to, byte[] d, int ch) =>
-        SteamNetworking.SendP2PPacket(to, d, d.Length, ch, d.Length > 1200 ? P2PSend.Reliable : P2PSend.Unreliable);
+    // одинаковые строки (Steam повторяет попытки раз в пару секунд) - в журнал раз в минуту
+    static readonly Dictionary<string, DateTime> said = new();
+    static void Once(string s)
+    {
+        if (said.TryGetValue(s, out var t) && (DateTime.Now - t).TotalSeconds < 60) return;
+        said[s] = DateTime.Now; Program.Log(s);
+    }
+    static string Reason(SteamNetConnectionInfo_t i) => i.m_eEndReason + (string.IsNullOrEmpty(i.m_szEndDebug) ? "" : " " + i.m_szEndDebug);
+    static SteamNetworkingIdentity Ident(CSteamID s) { var i = new SteamNetworkingIdentity(); i.SetSteamID(s); return i; }
+
+    public static unsafe void Send(CSteamID to, byte[] d, int ch)
+    {
+        var id = Ident(to);
+        fixed (byte* p = d) SteamNetworkingMessages.SendMessageToUser(ref id, (IntPtr)p, (uint)d.Length, Flags, ch);
+    }
+    public static void Receive(int ch, Action<CSteamID, byte[]> on)
+    {
+        for (int guard = 0; guard < 16; guard++)
+        {
+            int n = SteamNetworkingMessages.ReceiveMessagesOnChannel(ch, buf, buf.Length);
+            for (int i = 0; i < n; i++)
+            {
+                var m = SteamNetworkingMessage_t.FromIntPtr(buf[i]);
+                var data = new byte[m.m_cbSize];
+                if (m.m_cbSize > 0) Marshal.Copy(m.m_pData, data, 0, m.m_cbSize);
+                var from = m.m_identityPeer.GetSteamID();
+                SteamNetworkingMessage_t.Release(buf[i]);
+                on(from, data);
+            }
+            if (n < buf.Length) break;
+        }
+    }
+    public static void Close(CSteamID who) { try { var id = Ident(who); SteamNetworkingMessages.CloseSessionWithUser(ref id); } catch { } }
+    // состояние сессии для журнала: «Connecting», «Connected (relay)», «ProblemDetectedLocally 4001 ...»
+    public static string State(CSteamID who)
+    {
+        try
+        {
+            var id = Ident(who);
+            var s = SteamNetworkingMessages.GetSessionConnectionInfo(ref id, out var info, out _);
+            var t = s.ToString().Replace("k_ESteamNetworkingConnectionState_", "");
+            if (info.m_eEndReason != 0) t += " " + Reason(info);
+            if (s == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected)
+                t += (info.m_nFlags & 4 /*Relayed*/) != 0 ? " (relay)" : " (direct)";
+            return t;
+        }
+        catch (Exception ex) { return "? " + ex.Message; }
+    }
 }
 
 // хост: по UDP-сокету на каждого гостя (для игры это разные клиенты)
 sealed class Peer : IDisposable
 {
-    public readonly SteamId Id;
+    public readonly CSteamID Id;
     public readonly string Name;
     public readonly UdpClient Udp;
     public readonly ConcurrentQueue<byte[]> ToSteam = new();
     public DateTime LastSeen = DateTime.Now;
     volatile bool closed;
-    public Peer(SteamId id, string name, int gamePort)
+    public Peer(CSteamID id, string name, int gamePort)
     {
         Id = id; Name = name;
         Udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
@@ -501,40 +706,32 @@ static class HostP2P
     static readonly byte[] Hi = Encoding.ASCII.GetBytes("hi");
 
     public const int MaxGuests = 4;
-    static Peer? PeerOf(SteamId id)
+    static Peer? PeerOf(CSteamID id)
     {
-        if (Peers.TryGetValue(id.Value, out var p)) return p;
-        bool friend = false;
-        try { friend = new Friend(id).IsFriend; } catch { }
-        if (!friend || Peers.Count + HostDirect.Peers.Count >= MaxGuests) return null;
-        string name = id.ToString();
-        try { name = new Friend(id).Name; } catch { }
+        if (Peers.TryGetValue(id.m_SteamID, out var p)) return p;
+        if (!Program.IsFriend(id) || Peers.Count + HostDirect.Peers.Count >= MaxGuests) return null;
+        var name = Program.NameOf(id);
         p = new Peer(id, name, GamePort);
-        Peers[id.Value] = p;
-        Program.Log($"host: {name} connected");
+        Peers[id.m_SteamID] = p;
+        Program.Log($"host: {name} connected through Steam");
         return p;
     }
     public static void Pump()
     {
         // служебное: «hello» -> ответить «hi»
-        while (SteamNetworking.IsP2PPacketAvailable(1))
+        P2P.Receive(1, (from, d) =>
         {
-            var pk = SteamNetworking.ReadP2PPacket(1);
-            if (!pk.HasValue) break;
-            var p = PeerOf(pk.Value.SteamId); if (p == null) continue;
+            var p = PeerOf(from); if (p == null) return;
             p.LastSeen = DateTime.Now;
             P2P.Send(p.Id, Hi, 1);
-        }
+        });
         // игра гостя -> наша игра
-        int n = 0;
-        while (n++ < 512 && SteamNetworking.IsP2PPacketAvailable(0))
+        P2P.Receive(0, (from, d) =>
         {
-            var pk = SteamNetworking.ReadP2PPacket(0);
-            if (!pk.HasValue) break;
-            var p = PeerOf(pk.Value.SteamId); if (p == null) continue;
+            var p = PeerOf(from); if (p == null) return;
             p.LastSeen = DateTime.Now;
-            try { p.Udp.Send(pk.Value.Data, pk.Value.Data.Length); } catch { }
-        }
+            try { p.Udp.Send(d, d.Length); } catch { }
+        });
         // наша игра -> гостям
         foreach (var p in Peers.Values)
             while (p.ToSteam.TryDequeue(out var d)) P2P.Send(p.Id, d, 0);
@@ -546,7 +743,7 @@ static class HostP2P
             if ((DateTime.Now - kv.Value.LastSeen).TotalSeconds > 30 && Peers.TryRemove(kv.Key, out var p))
             {
                 p.Dispose();
-                try { SteamNetworking.CloseP2PSessionWithUser(p.Id); } catch { }
+                P2P.Close(p.Id);
                 Program.Log($"host: {p.Name} left");
             }
     }
@@ -572,12 +769,14 @@ static class Guest
         var g = Game; if (g == null || Udp == null) return;
         try { if (off == 0) Udp.Send(d, d.Length, g); else Udp.Send(d[off..], d.Length - off, g); } catch { }
     }
+    // пока связи нет - не копить старые пакеты игры
+    public static void TrimQueue() { while (FromGame.Count > 256 && FromGame.TryDequeue(out _)) { } }
 }
 
-// гость через Steam P2P
+// гость через Steam
 static class GuestP2P
 {
-    public static SteamId Host;
+    public static CSteamID Host;
     public static DateTime LastHi = DateTime.MinValue, HelloAt = DateTime.MinValue;
     public static bool EverUp;
     public static int PingMs;
@@ -585,30 +784,23 @@ static class GuestP2P
     static readonly byte[] HelloBytes = Encoding.ASCII.GetBytes("hello");
 
     public static void Hello() { HelloAt = DateTime.Now; P2P.Send(Host, HelloBytes, 1); }
-    public static void Pump()
+    public static void Receive()
     {
-        while (SteamNetworking.IsP2PPacketAvailable(1))
+        P2P.Receive(1, (from, d) =>
         {
-            var pk = SteamNetworking.ReadP2PPacket(1);
-            if (!pk.HasValue) break;
-            if (pk.Value.SteamId.Value != Host.Value) continue;
+            if (from != Host || d.Length != 2 || d[0] != (byte)'h' || d[1] != (byte)'i') return;
             LastHi = DateTime.Now; EverUp = true;
             PingMs = (int)(DateTime.Now - HelloAt).TotalMilliseconds;
-        }
-        int n = 0;
-        while (n++ < 512 && SteamNetworking.IsP2PPacketAvailable(0))
-        {
-            var pk = SteamNetworking.ReadP2PPacket(0);
-            if (!pk.HasValue) break;
-            Guest.ToGame(pk.Value.Data, 0);
-        }
-        while (Guest.FromGame.TryDequeue(out var d)) P2P.Send(Host, d, 0);
+        });
+        P2P.Receive(0, (from, d) => { if (from == Host) Guest.ToGame(d, 0); });
     }
+    public static void SendGame() { while (Guest.FromGame.TryDequeue(out var d)) P2P.Send(Host, d, 0); }
 }
 
-// ===================== прямой путь: пробивание NAT =====================
-// Один UDP-сокет на весь мост. Свой внешний адрес - у STUN-сервера (тот же сокет: роутер запоминает именно
-// это соответствие порта). Адреса - через лобби Steam. Оба стучатся друг к другу: роутер, увидев исходящий
+// ===================== прямой путь: пробивание NAT и UPnP =====================
+// Один UDP-сокет на весь мост (у хоста порт 7779, у гостя 7780, занят - любой). Свой внешний адрес - у
+// STUN-сервера (тот же сокет: роутер запоминает именно это соответствие порта), плюс проброс порта на роутере
+// по UPnP, если роутер умеет. Адреса - через лобби Steam. Оба стучатся друг к другу: роутер, увидев исходящий
 // пакет на адрес друга, пропускает пакеты оттуда. Первый байт: 0 - пакет игры, 1 - «привет», 2 - «ответ».
 static class Net
 {
@@ -627,6 +819,13 @@ static class Net
     {
         try { using var s = new System.Net.Sockets.Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp); s.Connect("8.8.8.8", 53); return ((IPEndPoint)s.LocalEndPoint!).Address.ToString(); }
         catch { return null; }
+    }
+    // серый адрес: домашняя сеть или сеть провайдера (CGNAT) - снаружи по нему не достучаться
+    public static bool IsPrivate(IPAddress ip)
+    {
+        var b = ip.GetAddressBytes();
+        return b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] < 32) || (b[0] == 192 && b[1] == 168)
+            || (b[0] == 100 && b[1] >= 64 && b[1] < 128) || b[0] == 127 || (b[0] == 169 && b[1] == 254);
     }
 }
 
@@ -694,20 +893,190 @@ static class Stun
     }
 }
 
+// проброс порта на роутере (UPnP IGD): тогда к нам можно достучаться без пробивания. Снимается при выходе
+// моста; если мост упал - сам истечёт через час.
+static class Upnp
+{
+    static string? control, service; static int mapped;
+    static readonly HttpClient http = new() { Timeout = TimeSpan.FromSeconds(3) };
+
+    // вернёт внешний «ip:порт» или null (роутер без UPnP, UPnP выключен, двойной NAT)
+    public static string? Map(int localPort, string? lan, string? stunPub)
+    {
+        try
+        {
+            if (!Discover()) { Program.Log("upnp: no router answered (UPnP is off or not supported)"); return null; }
+            var lanIp = InternalIp ?? lan?.Split(':')[0];
+            if (lanIp == null) return null;
+            var ext = Soap("GetExternalIPAddress", "", "NewExternalIPAddress", out var xerr);
+            if (ext == null || !IPAddress.TryParse(ext, out var extIp)) { Program.Log(xerr != null ? $"upnp: router didn't tell its external address ({xerr})" : "upnp: router has no external address (access point mode or behind another router)"); return null; }
+            var stunIp = stunPub?.Split(':')[0];
+            if (Net.IsPrivate(extIp) || (stunIp != null && stunIp != ext))
+            {
+                Program.Log($"upnp: router's external address {ext} is not the internet one ({stunIp ?? "?"}) - double NAT, port forwarding won't help");
+                return null;
+            }
+            var ports = new List<int> { localPort };
+            for (int i = 0; i < 3; i++) ports.Add(Random.Shared.Next(20000, 60000));
+            foreach (var p in ports)
+            {
+                foreach (var lease in new[] { 3600, 0 })
+                {
+                    var args = $"<NewRemoteHost></NewRemoteHost><NewExternalPort>{p}</NewExternalPort><NewProtocol>UDP</NewProtocol>" +
+                               $"<NewInternalPort>{localPort}</NewInternalPort><NewInternalClient>{lanIp}</NewInternalClient>" +
+                               $"<NewEnabled>1</NewEnabled><NewPortMappingDescription>LARP-Together</NewPortMappingDescription>" +
+                               $"<NewLeaseDuration>{lease}</NewLeaseDuration>";
+                    Soap("AddPortMapping", args, null, out var err);
+                    if (err == null)
+                    {
+                        mapped = p;
+                        Program.Log($"upnp: router forwards UDP {ext}:{p} -> {lanIp}:{localPort}" + (lease == 0 ? " (until the bridge exits)" : ""));
+                        return ext + ":" + p;
+                    }
+                    if (err == "725") continue;          // роутер умеет только бессрочный проброс
+                    Program.Log($"upnp: port {p} refused ({err})");
+                    break;                               // 718 - порт занят, другие - пробуем следующий порт
+                }
+            }
+        }
+        catch (Exception ex) { Program.Log("upnp: " + ex.Message); }
+        return null;
+    }
+    public static void Unmap()
+    {
+        if (mapped == 0 || control == null) return;
+        var p = mapped; mapped = 0;
+        Soap("DeletePortMapping", $"<NewRemoteHost></NewRemoteHost><NewExternalPort>{p}</NewExternalPort><NewProtocol>UDP</NewProtocol>", null, out var err);
+        Program.Log("upnp: port " + p + (err == null ? " closed" : " not closed (" + err + ")"));
+    }
+
+    public static string? InternalIp;   // адрес этого ПК в сети роутера (не обязательно сеть по умолчанию: VPN и т.п.)
+
+    static bool Discover()
+    {
+        // поиск роутера - с каждого сетевого адаптера: при VPN маршрут по умолчанию идёт мимо домашнего роутера
+        var socks = new List<(UdpClient u, string ip)>();
+        foreach (var ni in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (ni.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+            if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback) continue;
+            foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+            {
+                if (ua.Address.AddressFamily != AddressFamily.InterNetwork || !Net.IsPrivate(ua.Address) || ua.Address.ToString().StartsWith("127.")) continue;
+                try { socks.Add((new UdpClient(new IPEndPoint(ua.Address, 0)), ua.Address.ToString())); } catch { }
+            }
+        }
+        var to = new IPEndPoint(IPAddress.Parse("239.255.255.250"), 1900);
+        foreach (var (u, _) in socks)
+            foreach (var st in new[] { "urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+                                        "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1" })
+            {
+                var q = Encoding.ASCII.GetBytes($"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: {st}\r\n\r\n");
+                try { u.Send(q, q.Length, to); } catch { }
+            }
+        var locs = new List<(string loc, string ip)>();
+        var until = DateTime.Now.AddSeconds(2.5);
+        while (DateTime.Now < until)
+        {
+            bool any = false;
+            foreach (var (u, ip) in socks)
+            {
+                if (u.Available == 0) continue;
+                any = true;
+                try
+                {
+                    var ep = new IPEndPoint(IPAddress.Any, 0);
+                    var txt = Encoding.ASCII.GetString(u.Receive(ref ep));
+                    foreach (var line in txt.Split("\r\n"))
+                        if (line.StartsWith("LOCATION:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var l = line[9..].Trim();
+                            if (!locs.Any(x => x.loc == l)) locs.Add((l, ip));
+                        }
+                }
+                catch { }
+            }
+            if (!any) Thread.Sleep(20);
+        }
+        foreach (var (u, _) in socks) u.Dispose();
+        foreach (var (loc, ip) in locs)
+        {
+            try
+            {
+                var xml = XDocument.Parse(http.GetStringAsync(loc).GetAwaiter().GetResult());
+                var baseUrl = xml.Descendants().FirstOrDefault(e => e.Name.LocalName == "URLBase")?.Value;
+                foreach (var s in xml.Descendants().Where(e => e.Name.LocalName == "service"))
+                {
+                    var type = s.Elements().FirstOrDefault(e => e.Name.LocalName == "serviceType")?.Value ?? "";
+                    var ctl = s.Elements().FirstOrDefault(e => e.Name.LocalName == "controlURL")?.Value;
+                    if (ctl == null || !(type.Contains(":WANIPConnection:") || type.Contains(":WANPPPConnection:"))) continue;
+                    control = new Uri(new Uri(string.IsNullOrEmpty(baseUrl) ? loc : baseUrl), ctl).ToString();
+                    service = type; InternalIp = ip;
+                    var who = xml.Descendants().FirstOrDefault(e => e.Name.LocalName == "modelName")?.Value;
+                    Program.Log($"upnp: router {who ?? "?"} ({type.Split(':').Reverse().Skip(1).FirstOrDefault()})");
+                    // у WANPPP бывает неактивное подключение - берём первое, где роутер знает внешний адрес
+                    if (Soap("GetExternalIPAddress", "", "NewExternalIPAddress", out _) is string x && x != "" && x != "0.0.0.0") return true;
+                }
+            }
+            catch (Exception ex) { Program.Log($"upnp: {loc}: {ex.Message}"); }
+        }
+        return control != null;
+    }
+
+    // вызов SOAP; вернёт значение поля outName (если задано), err - код ошибки UPnP или null
+    static string? Soap(string action, string args, string? outName, out string? err)
+    {
+        err = null;
+        if (control == null || service == null) { err = "no router"; return null; }
+        try
+        {
+            var body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
+                       $"<s:Body><u:{action} xmlns:u=\"{service}\">{args}</u:{action}></s:Body></s:Envelope>";
+            using var req = new HttpRequestMessage(HttpMethod.Post, control);
+            req.Content = new StringContent(body, Encoding.UTF8, "text/xml");
+            req.Headers.TryAddWithoutValidation("SOAPAction", $"\"{service}#{action}\"");
+            using var resp = http.Send(req);
+            var txt = new StreamReader(resp.Content.ReadAsStream()).ReadToEnd();
+            if (!resp.IsSuccessStatusCode)
+            {
+                try { err = XDocument.Parse(txt).Descendants().FirstOrDefault(e => e.Name.LocalName == "errorCode")?.Value; } catch { }
+                err ??= "HTTP " + (int)resp.StatusCode;
+                return null;
+            }
+            if (outName == null) return "";
+            return XDocument.Parse(txt).Descendants().FirstOrDefault(e => e.Name.LocalName == outName)?.Value;
+        }
+        catch (Exception ex) { err = ex.Message; return null; }
+    }
+}
+
 // общий для хоста и гостя: сокет, STUN, адреса
 static class DirectSock
 {
-    public static UdpClient Open(out string? pub, out string? lan)
+    public static UdpClient Open(int port, out string? pub, out string? lan)
     {
-        var s = new UdpClient(new IPEndPoint(IPAddress.Any, 0));
+        UdpClient s;
+        try { s = new UdpClient(new IPEndPoint(IPAddress.Any, port)); }
+        catch (SocketException) { s = new UdpClient(new IPEndPoint(IPAddress.Any, 0)); }   // порт занят - любой
         // Windows: ответ ICMP «порт закрыт» иначе роняет Receive с исключением (у пробивания это обычное дело)
         try { s.Client.IOControl(-1744830452 /* SIO_UDP_CONNRESET */, new byte[] { 0 }, null); } catch { }
         var e = Stun.Query(s);
         pub = e?.ToString();
         var ip = Net.LanIp();
         lan = ip != null ? ip + ":" + ((IPEndPoint)s.Client.LocalEndPoint!).Port : null;
-        if (pub == null) Program.Log("stun: no answer - direct path off (Steam P2P only)");
+        if (pub == null) Program.Log("stun: no answer - direct path only by UPnP or LAN");
         return s;
+    }
+    // адреса для лобби: addr - по STUN, uaddr - проброс UPnP, faddr - внешний IP + свой порт (ручной проброс), laddr - LAN
+    public static List<(string, string)> Addrs(UdpClient s, string? pub, string? upnp, string? lan)
+    {
+        var r = new List<(string, string)>();
+        if (pub != null) r.Add(("addr", pub));
+        if (upnp != null) r.Add(("uaddr", upnp));
+        var lp = ((IPEndPoint)s.Client.LocalEndPoint!).Port;
+        if (pub != null) { var f = pub.Split(':')[0] + ":" + lp; if (f != pub && f != upnp) r.Add(("faddr", f)); }
+        if (lan != null) r.Add(("laddr", lan));
+        return r;
     }
 }
 
@@ -740,16 +1109,19 @@ sealed class DirectPeer : IDisposable
 static class HostDirect
 {
     public static int GamePort = 7777;
-    public static string? Pub, Lan;
     public static readonly ConcurrentDictionary<string, DirectPeer> Peers = new();
     static UdpClient? sock;
+    static List<(string, string)> addrs = new();
     static readonly ConcurrentDictionary<string, string> names = new();   // адрес -> имя в Steam (из лобби)
+    static readonly ConcurrentDictionary<string, bool> strangers = new();
     static readonly byte[] Hi = { 2 }, HelloB = { 1 };
+    public static List<(string, string)> Addrs() => addrs;
 
     public static void Start()
     {
-        sock = DirectSock.Open(out Pub, out Lan);
-        if (Pub == null && Lan == null) return;
+        sock = DirectSock.Open(Program.HostDirectPort, out var pub, out var lan);
+        var up = Upnp.Map(((IPEndPoint)sock.Client.LocalEndPoint!).Port, lan, pub);
+        addrs = DirectSock.Addrs(sock, pub, up, lan);
         new Thread(() =>
         {
             var ep = new IPEndPoint(IPAddress.Any, 0);
@@ -763,17 +1135,23 @@ static class HostDirect
                     if (d[0] == 1)
                     {
                         // «привет»: гость достучался - ответить и завести ему подключение к игре. Только с адресов
-                        // друзей, вошедших в лобби Steam (их адреса - из данных участников); чужие - молча мимо
+                        // друзей, вошедших в лобби Steam (их адреса - из данных участников); чужие - мимо
                         if (!Peers.ContainsKey(key))
                         {
-                            if (!Allowed(ep) || Peers.Count + HostP2P.Peers.Count >= HostP2P.MaxGuests) continue;
-                            var nm = names.TryGetValue(key, out var n) ? n : key;
+                            if (!Allowed(ep))
+                            {
+                                if (strangers.Count < 20 && strangers.TryAdd(key, true)) Program.Log($"host: knock from {key} - not a lobby member's address, ignored");
+                                continue;
+                            }
+                            if (Peers.Count + HostP2P.Peers.Count >= HostP2P.MaxGuests) continue;
+                            var nm = names.TryGetValue(key, out var n) ? n : names.FirstOrDefault(kv => kv.Key.StartsWith(ep.Address + ":")).Value ?? key;
                             Peers[key] = new DirectPeer(new IPEndPoint(ep.Address, ep.Port), nm, GamePort, sock);
                             Program.Log($"host: {nm} connected directly ({key})");
                         }
                         Peers[key].LastSeen = DateTime.Now;
                         sock.Send(Hi, 1, ep);
                     }
+                    else if (d[0] == 2) { }   // гость ответил на наш стук - его «привет» придёт следом
                     else if (d[0] == 0 && Peers.TryGetValue(key, out var p))
                     {
                         p.LastSeen = DateTime.Now;
@@ -788,10 +1166,10 @@ static class HostDirect
     static readonly ConcurrentDictionary<string, bool> allowedIps = new();
     static bool Allowed(IPEndPoint ep) => names.ContainsKey(ep.ToString()) || allowedIps.ContainsKey(ep.Address.ToString());
     // гость из лобби: стучимся на его адреса, пока он не на связи (открывает наш NAT навстречу ему)
-    public static void Punch(string name, string? addr, string? laddr)
+    public static void Punch(string name, IEnumerable<string?> guestAddrs)
     {
         if (sock == null) return;
-        foreach (var a in new[] { addr, laddr })
+        foreach (var a in guestAddrs)
         {
             var ep = Net.Parse(a); if (ep == null) continue;
             names[ep.ToString()] = name;
@@ -800,7 +1178,6 @@ static class HostDirect
             try { sock.Send(HelloB, 1, ep); } catch { }
         }
     }
-    public static void Pump() { }
     public static void DropSilent()
     {
         foreach (var kv in Peers)
@@ -811,22 +1188,26 @@ static class HostDirect
 
 static class GuestDirect
 {
-    public static string? Pub, Lan;
     public static DateTime LastHi = DateTime.MinValue, HelloAt = DateTime.MinValue;
     public static bool EverUp;
     public static int PingMs;
     public static bool IsUp => (DateTime.Now - LastHi).TotalSeconds < 10;
     static UdpClient? sock;
+    static List<(string, string)> addrs = new();
     static volatile IPEndPoint? host;
     static readonly List<IPEndPoint> targets = new();
     static readonly byte[] HelloB = { 1 };
+    public static List<(string, string)> Addrs() => addrs;
 
     public static void Start()
     {
-        sock = DirectSock.Open(out Pub, out Lan);
+        sock = DirectSock.Open(Program.GuestDirectPort, out var pub, out var lan);
+        var up = Upnp.Map(((IPEndPoint)sock.Client.LocalEndPoint!).Port, lan, pub);
+        addrs = DirectSock.Addrs(sock, pub, up, lan);
         new Thread(() =>
         {
             var ep = new IPEndPoint(IPAddress.Any, 0);
+            bool knockLogged = false;
             while (!Program.Quit)
             {
                 try
@@ -835,25 +1216,32 @@ static class GuestDirect
                     if (d.Length == 0) continue;
                     // только хост: его адреса из лобби (или тот же IP с другим портом)
                     var hh = host;
-                    bool fromHost = hh != null ? hh.Equals(ep) : targets.Any(t => t.Address.Equals(ep.Address));
+                    bool fromHost;
+                    lock (targets) fromHost = hh != null ? hh.Equals(ep) : targets.Any(t => t.Address.Equals(ep.Address));
                     if (!fromHost) continue;
                     if (d[0] == 2)
                     {
-                        if (host == null) Program.Log($"join: host answered from {ep}");
+                        if (host == null) Program.Log($"join: host answered directly from {ep}");
                         host = new IPEndPoint(ep.Address, ep.Port);
                         LastHi = DateTime.Now; EverUp = true;
                         PingMs = (int)(DateTime.Now - HelloAt).TotalMilliseconds;
                     }
-                    else if (d[0] == 1) { try { sock.Send(new byte[] { 2 }, 1, ep); } catch { } }   // хост стучится - ответить
+                    else if (d[0] == 1)
+                    {
+                        // хост стучится - ответить «привет» (у хоста «привет» заводит подключение)
+                        if (!knockLogged) { knockLogged = true; Program.Log($"join: host's knock got through from {ep}"); }
+                        try { sock.Send(HelloB, 1, ep); } catch { }
+                    }
                     else if (d[0] == 0) Guest.ToGame(d, 1);
                 }
                 catch { if (Program.Quit) break; }
             }
         }) { IsBackground = true, Name = "direct guest" }.Start();
     }
-    public static bool SetTargets(string? addr, string? laddr)
+    public static bool SetTargets(IEnumerable<string?> hostAddrs)
     {
-        foreach (var a in new[] { addr, laddr }) { var ep = Net.Parse(a); if (ep != null) targets.Add(ep); }
+        lock (targets)
+            foreach (var a in hostAddrs) { var ep = Net.Parse(a); if (ep != null && !targets.Contains(ep)) targets.Add(ep); }
         return sock != null && targets.Count > 0;
     }
     public static void Hello()
@@ -862,9 +1250,9 @@ static class GuestDirect
         HelloAt = DateTime.Now;
         var h = host;
         if (h != null) { try { sock.Send(HelloB, 1, h); } catch { } return; }
-        foreach (var t in targets) { try { sock.Send(HelloB, 1, t); } catch { } }
+        lock (targets) foreach (var t in targets) { try { sock.Send(HelloB, 1, t); } catch { } }
     }
-    public static void Pump()
+    public static void SendGame()
     {
         var h = host; if (sock == null || h == null) return;
         while (Guest.FromGame.TryDequeue(out var d)) { try { sock.Send(Net.Wrap(0, d), d.Length + 1, h); } catch { } }
@@ -878,6 +1266,9 @@ sealed class Status
     readonly Dictionary<string, string> kv = new();
     public string StopFile => Path.Combine(Path.GetDirectoryName(path) ?? ".", "bridge_stop");
     public string OwnerFile => Path.Combine(Path.GetDirectoryName(path) ?? ".", "bridge_owner");
+    public string PickFile => Path.Combine(Path.GetDirectoryName(path) ?? ".", "bridge_pick");
+    public List<string> Keys() { lock (kv) return kv.Keys.ToList(); }
+    public void Remove(string k) { lock (kv) kv.Remove(k); }
     public Status(string p) { path = p; }
     public void Set(string k, string v) { lock (kv) kv[k] = v.Replace('\n', ' '); }
     public string? Get(string k) { lock (kv) return kv.TryGetValue(k, out var v) ? v : null; }
